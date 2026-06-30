@@ -1,14 +1,17 @@
+"""Tree and parse-node data structures plus treebank loading."""
+
+from __future__ import annotations
+
 import collections.abc
-import gzip
-import numpy as np
+from typing import Iterator
 
 
-class TreebankNode(object):
+class TreebankNode:
     pass
 
 
 class InternalTreebankNode(TreebankNode):
-    def __init__(self, label, children):
+    def __init__(self, label: str, children: collections.abc.Sequence) -> None:
         assert isinstance(label, str)
         self.label = label
 
@@ -21,16 +24,14 @@ class InternalTreebankNode(TreebankNode):
 
         self.children = tuple(children)
 
-    def linearize(self):
-        return "({} {})".format(
-            self.label, " ".join(child.linearize() for child in self.children)
-        )
+    def linearize(self) -> str:
+        return f"({self.label} {' '.join(child.linearize() for child in self.children)})"
 
-    def leaves(self):
+    def leaves(self) -> Iterator["LeafTreebankNode"]:
         for child in self.children:
             yield from child.leaves()
 
-    def convert(self, index=0, nocache=False):
+    def convert(self, index: int = 0, nocache: bool = False) -> "InternalParseNode":
         tree = self
         sublabels = [self.label]
 
@@ -49,7 +50,7 @@ class InternalTreebankNode(TreebankNode):
 
 
 class LeafTreebankNode(TreebankNode):
-    def __init__(self, word_idx, tag, word, lbound, rbound, llabel, rlabel):
+    def __init__(self, word_idx, tag, word, lbound, rbound, llabel, rlabel) -> None:
         assert isinstance(tag, str)
         self.tag = tag
 
@@ -65,13 +66,13 @@ class LeafTreebankNode(TreebankNode):
         self.llabel = llabel
         self.rlabel = rlabel
 
-    def linearize(self):
-        return "({} {})".format(self.tag, self.word)
+    def linearize(self) -> str:
+        return f"({self.tag} {self.word})"
 
-    def leaves(self):
+    def leaves(self) -> Iterator["LeafTreebankNode"]:
         yield self
 
-    def convert(self, index=0):
+    def convert(self, index: int = 0) -> "LeafParseNode":
         return LeafParseNode(
             index,
             self.tag,
@@ -83,12 +84,12 @@ class LeafTreebankNode(TreebankNode):
         )
 
 
-class ParseNode(object):
+class ParseNode:
     pass
 
 
 class InternalParseNode(ParseNode):
-    def __init__(self, label, children, nocache=False):
+    def __init__(self, label, children, nocache: bool = False) -> None:
         assert isinstance(label, tuple)
         assert all(isinstance(sublabel, str) for sublabel in label)
         assert label
@@ -108,11 +109,11 @@ class InternalParseNode(ParseNode):
 
         self.nocache = nocache
 
-    def leaves(self):
+    def leaves(self) -> Iterator["LeafParseNode"]:
         for child in self.children:
             yield from child.leaves()
 
-    def convert(self):
+    def convert(self) -> "InternalTreebankNode":
         children = [child.convert() for child in self.children]
         tree = InternalTreebankNode(self.label[-1], children)
         for sublabel in reversed(self.label[:-1]):
@@ -143,7 +144,7 @@ class InternalParseNode(ParseNode):
 
 
 class LeafParseNode(ParseNode):
-    def __init__(self, index, tag, word, lbound, rbound, llabel, rlabel):
+    def __init__(self, index, tag, word, lbound, rbound, llabel, rlabel) -> None:
         assert isinstance(index, int)
         assert index >= 0
         self.left = index
@@ -161,14 +162,14 @@ class LeafParseNode(ParseNode):
         assert isinstance(word, str)
         self.word = word
 
-    def leaves(self):
+    def leaves(self) -> Iterator["LeafParseNode"]:
         yield self
 
     def chil_enclosing(self, left, right):
         assert self.left <= left < right <= self.right
         return self
 
-    def convert(self):
+    def convert(self) -> "LeafTreebankNode":
         return LeafTreebankNode(
             self.left,
             self.tag,
@@ -180,7 +181,7 @@ class LeafParseNode(ParseNode):
         )
 
 
-def load_trees(path, strip_top=True):
+def load_trees(path, strip_top: bool = True):
     with open(path) as infile:
         treebank = infile.read()
 
@@ -254,8 +255,7 @@ def load_trees(path, strip_top=True):
             label = tree.tag
             if label == "-NONE-":
                 return None
-            else:
-                return tree
+            return tree
 
         tr = []
         label = tree.label
@@ -267,8 +267,7 @@ def load_trees(path, strip_top=True):
                 tr.append(new_node)
         if tr == []:
             return None
-        else:
-            return InternalTreebankNode(label, tr)
+        return InternalTreebankNode(label, tr)
 
     def get_lbound(tree, is_right_child=False):
         if not isinstance(tree, LeafTreebankNode) and len(tree.children) == 1:
@@ -343,8 +342,7 @@ def load_trees(path, strip_top=True):
                 tr.append(new_node)
         if tr == []:
             return None
-        else:
-            return InternalTreebankNode(label, tr)
+        return InternalTreebankNode(label, tr)
 
     new_trees = []
     for i, tree in enumerate(trees):

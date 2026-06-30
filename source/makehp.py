@@ -1,50 +1,57 @@
-class HParams:
-    _skip_keys = ["populate_arguments", "set_from_args", "print", "to_dict"]
+"""A minimal hyperparameter container exposed to argparse."""
 
-    def __init__(self, **kwargs):
+from __future__ import annotations
+
+from typing import Any
+
+
+class HParams:
+    _skip_keys = {"populate_arguments", "set_from_args", "print", "to_dict"}
+
+    def __init__(self, **kwargs: Any) -> None:
         for k, v in kwargs.items():
             setattr(self, k, v)
 
-    def __getitem__(self, item):
+    def __getitem__(self, item: str) -> Any:
         return getattr(self, item)
 
-    def __setitem__(self, item, value):
+    def __setitem__(self, item: str, value: Any) -> None:
         if not hasattr(self, item):
-            raise KeyError("Hyperparameter {} has not been declared yet".format(item))
+            raise KeyError(f"Hyperparameter {item} has not been declared yet")
         setattr(self, item, value)
 
-    def to_dict(self):
-        res = {}
+    def to_dict(self) -> dict[str, Any]:
+        res: dict[str, Any] = {}
         for k in dir(self):
             if k.startswith("_") or k in self._skip_keys:
                 continue
             res[k] = self[k]
         return res
 
-    def populate_arguments(self, parser):
+    def populate_arguments(self, parser: Any) -> None:
         for k in dir(self):
             if k.startswith("_") or k in self._skip_keys:
                 continue
             v = self[k]
-            k = k.replace("_", "-")
+            flag = k.replace("_", "-")
             if type(v) in (int, float):
-                parser.add_argument("--{}".format(k), type=type(v), default=v)
+                parser.add_argument(f"--{flag}", type=type(v), default=v)
             elif isinstance(v, bool):
                 if not v:
-                    parser.add_argument("--{}".format(k), action="store_true")
+                    parser.add_argument(f"--{flag}", action="store_true")
                 else:
-                    parser.add_argument("--no-{}".format(k), action="store_false")
+                    parser.add_argument(f"--no-{flag}", action="store_false")
 
-    def set_from_args(self, args):
+    def set_from_args(self, args: Any) -> None:
         for k in dir(self):
             if k.startswith("_") or k in self._skip_keys:
                 continue
             if hasattr(args, k):
                 self[k] = getattr(args, k)
-            elif hasattr(args, "no_{}".format(k)):
-                self[k] = getattr(args, "no_{}".format(k))
+            elif hasattr(args, f"no_{k}"):
+                self[k] = getattr(args, f"no_{k}")
 
-    def print(self):
+    def print(self) -> None:
         for k in dir(self):
             if k.startswith("_") or k in self._skip_keys:
                 continue

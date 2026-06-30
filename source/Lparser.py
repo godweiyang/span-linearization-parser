@@ -1,30 +1,30 @@
-import functools
+"""Span-based linearization chart parser built on a Transformer encoder."""
+
+from __future__ import annotations
 
 import numpy as np
-
 import torch
-from torch.autograd import Variable
 import torch.nn as nn
-import torch.nn.init as init
 import torch.nn.functional as F
-
-use_cuda = torch.cuda.is_available()
-if use_cuda:
-    torch_t = torch.cuda
-
-    def from_numpy(ndarray):
-        return torch.from_numpy(ndarray).pin_memory().cuda(non_blocking=True)
-
-
-else:
-    print("Not using CUDA!")
-    torch_t = torch
-    from torch import from_numpy
 
 import makehp
 import utils
 
 import trees
+
+# A single device handle replaces the old ``torch_t`` / ``use_cuda`` duality.
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if DEVICE.type == "cpu":
+    print("Not using CUDA!")
+
+
+def from_numpy(ndarray: np.ndarray) -> torch.Tensor:
+    """Move a numpy array to the active device (with pinned staging on CUDA)."""
+    tensor = torch.from_numpy(ndarray)
+    if DEVICE.type == "cuda":
+        return tensor.pin_memory().to(DEVICE, non_blocking=True)
+    return tensor
+
 
 START = "<START>"
 STOP = "<STOP>"
@@ -66,13 +66,11 @@ BERT_TOKEN_MAPPING = {
 
 
 class BatchIndices:
-    """
-    Batch indices container class (used to implement packed batches)
-    """
+    """Batch indices container used to implement packed batches."""
 
-    def __init__(self, batch_idxs_np):
+    def __init__(self, batch_idxs_np: np.ndarray):
         self.batch_idxs_np = batch_idxs_np
-        self.batch_idxs_torch = from_numpy(batch_idxs_np)
+        self.batch_idxs_torch = torch.from_numpy(batch_idxs_np).to(DEVICE)
 
         self.batch_size = int(1 + np.max(batch_idxs_np))
 
@@ -82,131 +80,65 @@ class BatchIndices:
         )[0]
         self.seq_lens_np = self.boundaries_np[1:] - self.boundaries_np[:-1]
         assert len(self.seq_lens_np) == self.batch_size
-        self.max_len = int(np.max(self.boundaries_np[1:] - self.boundaries_np[:-1]))
+        self.max_len = int(np.max(self.seq_lens_np))
 
 
-#
-class FeatureDropoutFunction(torch.autograd.function.InplaceFunction):
-    @classmethod
-    def forward(cls, ctx, input, batch_idxs, p=0.5, train=False, inplace=False):
-        if p < 0 or p > 1:
-            raise ValueError(
-                "dropout probability has to be between 0 and 1, " "but got {}".format(p)
-            )
-
-        ctx.p = p
-        ctx.train = train
-        ctx.inplace = inplace
-
-        if ctx.inplace:
-            ctx.mark_dirty(input)
-            output = input
-        else:
-            output = input.clone()
-
-        if ctx.p > 0 and ctx.train:
-            ctx.noise = input.new().resize_(batch_idxs.batch_size, input.size(1))
-            if ctx.p == 1:
-                ctx.noise.fill_(0)
-            else:
-                ctx.noise.bernoulli_(1 - ctx.p).div_(1 - ctx.p)
-            ctx.noise = ctx.noise[batch_idxs.batch_idxs_torch, :]
-            output.mul_(ctx.noise)
-
-        return output
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if ctx.p > 0 and ctx.train:
-            return grad_output.mul(Variable(ctx.noise)), None, None, None, None
-        else:
-            return grad_output, None, None, None, None
-
-
-#
 class FeatureDropout(nn.Module):
-    """
-    Feature-level dropout: takes an input of size len x num_features and drops
-    each feature with probabibility p. A feature is dropped across the full
-    portion of the input that corresponds to a single batch element.
+    """Feature-level dropout.
+
+    Takes an input of size ``len x num_features`` and drops each feature with
+    probability ``p``. A dropped feature is dropped across the full portion of
+    the input that corresponds to a single batch element.
     """
 
-    def __init__(self, p=0.5, inplace=False):
+    def __init__(self, p: float = 0.5):
         super().__init__()
-        if p < 0 or p > 1:
+        if not 0.0 <= p <= 1.0:
             raise ValueError(
-                "dropout probability has to be between 0 and 1, " "but got {}".format(p)
+                f"dropout probability has to be between 0 and 1, but got {p}"
             )
         self.p = p
-        self.inplace = inplace
 
-    def forward(self, input, batch_idxs):
-        return FeatureDropoutFunction.apply(
-            input, batch_idxs, self.p, self.training, self.inplace
-        )
-
-
-#
-class LayerNormalization(nn.Module):
-    def __init__(self, d_hid, eps=1e-3, affine=True):
-        super(LayerNormalization, self).__init__()
-
-        self.eps = eps
-        self.affine = affine
-        if self.affine:
-            self.a_2 = nn.Parameter(torch.ones(d_hid), requires_grad=True)
-            self.b_2 = nn.Parameter(torch.zeros(d_hid), requires_grad=True)
-
-    def forward(self, z):
-        if z.size(-1) == 1:
-            return z
-
-        mu = torch.mean(z, keepdim=True, dim=-1)
-        sigma = torch.std(z, keepdim=True, dim=-1)
-        ln_out = (z - mu.expand_as(z)) / (sigma.expand_as(z) + self.eps)
-        if self.affine:
-            ln_out = ln_out * self.a_2.expand_as(ln_out) + self.b_2.expand_as(ln_out)
-
-        return ln_out
+    def forward(self, x: torch.Tensor, batch_idxs: BatchIndices) -> torch.Tensor:
+        if not self.training or self.p == 0.0:
+            return x
+        # One mask per batch element, shared across all of its tokens.
+        mask = x.new_empty(batch_idxs.batch_size, x.size(-1))
+        if self.p == 1.0:
+            mask.zero_()
+        else:
+            mask.bernoulli_(1 - self.p).div_(1 - self.p)
+        mask = mask[batch_idxs.batch_idxs_torch]
+        return x * mask
 
 
-#
 class ScaledAttention(nn.Module):
-    def __init__(self, hparams, attention_dropout=0.1):
-        super(ScaledAttention, self).__init__()
+    def __init__(self, hparams, attention_dropout: float = 0.1):
+        super().__init__()
         self.hparams = hparams
         self.temper = hparams.d_model ** 0.5
         self.dropout = nn.Dropout(attention_dropout)
-        self.softmax = nn.Softmax(dim=1)
 
     def forward(self, q, k, v, attn_mask=None):
-        # q: [batch, slot, feat]
-        # k: [batch, slot, feat]
-        # v: [batch, slot, feat]
-
+        # q: [batch, slot, feat], k: [batch, slot, feat], v: [batch, slot, feat]
         attn = torch.bmm(q, k.transpose(1, 2)) / self.temper
 
         if attn_mask is not None:
-            assert attn_mask.size() == attn.size(), (
-                "Attention mask shape {} mismatch "
-                "with Attention logit tensor shape "
-                "{}.".format(attn_mask.size(), attn.size())
+            assert attn_mask.shape == attn.shape, (
+                f"Attention mask shape {attn_mask.shape} mismatch "
+                f"with attention logit tensor shape {attn.shape}."
             )
+            attn = attn.masked_fill(attn_mask, float("-inf"))
 
-            attn.data.masked_fill_(attn_mask, -float("inf"))
-
-        attn = self.softmax(attn.transpose(1, 2)).transpose(1, 2)
+        attn = attn.softmax(dim=-1)
         attn = self.dropout(attn)
         output = torch.bmm(attn, v)
 
         return output, attn
 
 
-#
 class MultiHeadAttention(nn.Module):
-    """
-    Multi-head attention module
-    """
+    """Multi-head attention module (supports partitioned content/positional)."""
 
     def __init__(
         self,
@@ -215,11 +147,11 @@ class MultiHeadAttention(nn.Module):
         d_model,
         d_k,
         d_v,
-        residual_dropout=0.1,
-        attention_dropout=0.1,
+        residual_dropout: float = 0.1,
+        attention_dropout: float = 0.1,
         d_positional=None,
     ):
-        super(MultiHeadAttention, self).__init__()
+        super().__init__()
 
         self.n_head = n_head
         self.d_k = d_k
@@ -236,43 +168,43 @@ class MultiHeadAttention(nn.Module):
             self.d_positional = d_positional
 
             self.w_qs1 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_content, d_k // 2)
+                torch.empty(n_head, self.d_content, d_k // 2, device=DEVICE)
             )
             self.w_ks1 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_content, d_k // 2)
+                torch.empty(n_head, self.d_content, d_k // 2, device=DEVICE)
             )
             self.w_vs1 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_content, d_v // 2)
+                torch.empty(n_head, self.d_content, d_v // 2, device=DEVICE)
             )
 
             self.w_qs2 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_positional, d_k // 2)
+                torch.empty(n_head, self.d_positional, d_k // 2, device=DEVICE)
             )
             self.w_ks2 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_positional, d_k // 2)
+                torch.empty(n_head, self.d_positional, d_k // 2, device=DEVICE)
             )
             self.w_vs2 = nn.Parameter(
-                torch_t.FloatTensor(n_head, self.d_positional, d_v // 2)
+                torch.empty(n_head, self.d_positional, d_v // 2, device=DEVICE)
             )
 
-            init.xavier_normal_(self.w_qs1)
-            init.xavier_normal_(self.w_ks1)
-            init.xavier_normal_(self.w_vs1)
+            nn.init.xavier_normal_(self.w_qs1)
+            nn.init.xavier_normal_(self.w_ks1)
+            nn.init.xavier_normal_(self.w_vs1)
 
-            init.xavier_normal_(self.w_qs2)
-            init.xavier_normal_(self.w_ks2)
-            init.xavier_normal_(self.w_vs2)
+            nn.init.xavier_normal_(self.w_qs2)
+            nn.init.xavier_normal_(self.w_ks2)
+            nn.init.xavier_normal_(self.w_vs2)
         else:
-            self.w_qs = nn.Parameter(torch_t.FloatTensor(n_head, d_model, d_k))
-            self.w_ks = nn.Parameter(torch_t.FloatTensor(n_head, d_model, d_k))
-            self.w_vs = nn.Parameter(torch_t.FloatTensor(n_head, d_model, d_v))
+            self.w_qs = nn.Parameter(torch.empty(n_head, d_model, d_k, device=DEVICE))
+            self.w_ks = nn.Parameter(torch.empty(n_head, d_model, d_k, device=DEVICE))
+            self.w_vs = nn.Parameter(torch.empty(n_head, d_model, d_v, device=DEVICE))
 
-            init.xavier_normal_(self.w_qs)
-            init.xavier_normal_(self.w_ks)
-            init.xavier_normal_(self.w_vs)
+            nn.init.xavier_normal_(self.w_qs)
+            nn.init.xavier_normal_(self.w_ks)
+            nn.init.xavier_normal_(self.w_vs)
 
         self.attention = ScaledAttention(hparams, attention_dropout=attention_dropout)
-        self.layer_norm = LayerNormalization(d_model)
+        self.layer_norm = nn.LayerNorm(d_model, eps=1e-3)
 
         if not self.partitioned:
             self.proj = nn.Linear(n_head * d_v, d_model, bias=False)
@@ -327,13 +259,12 @@ class MultiHeadAttention(nn.Module):
 
         len_padded = batch_idxs.max_len
         mb_size = batch_idxs.batch_size
-        q_padded = q_s.data.new(n_head, mb_size, len_padded, d_k).fill_(0.0)
-        k_padded = k_s.data.new(n_head, mb_size, len_padded, d_k).fill_(0.0)
-        v_padded = v_s.data.new(n_head, mb_size, len_padded, d_v).fill_(0.0)
-        q_padded = Variable(q_padded)
-        k_padded = Variable(k_padded)
-        v_padded = Variable(v_padded)
-        invalid_mask = torch_t.ByteTensor(mb_size, len_padded).fill_(True).bool()
+        q_padded = q_s.new_zeros(n_head, mb_size, len_padded, d_k)
+        k_padded = k_s.new_zeros(n_head, mb_size, len_padded, d_k)
+        v_padded = v_s.new_zeros(n_head, mb_size, len_padded, d_v)
+        invalid_mask = torch.ones(
+            mb_size, len_padded, dtype=torch.bool, device=q_s.device
+        )
 
         for i, (start, end) in enumerate(
             zip(batch_idxs.boundaries_np[:-1], batch_idxs.boundaries_np[1:])
@@ -341,7 +272,7 @@ class MultiHeadAttention(nn.Module):
             q_padded[:, i, : end - start, :] = q_s[:, start:end, :]
             k_padded[:, i, : end - start, :] = k_s[:, start:end, :]
             v_padded[:, i, : end - start, :] = v_s[:, start:end, :]
-            invalid_mask[i, : end - start].fill_(False)
+            invalid_mask[i, : end - start] = False
 
         return (
             q_padded.view(-1, len_padded, d_k),
@@ -358,21 +289,14 @@ class MultiHeadAttention(nn.Module):
         outputs = outputs.view(n_head, -1, self.d_v)
 
         if not self.partitioned:
-            outputs = (
-                torch.transpose(outputs, 0, 1).contiguous().view(-1, n_head * self.d_v)
-            )
-
+            outputs = outputs.transpose(0, 1).contiguous().view(-1, n_head * self.d_v)
             outputs = self.proj(outputs)
         else:
             d_v1 = self.d_v // 2
             outputs1 = outputs[:, :, :d_v1]
             outputs2 = outputs[:, :, d_v1:]
-            outputs1 = (
-                torch.transpose(outputs1, 0, 1).contiguous().view(-1, n_head * d_v1)
-            )
-            outputs2 = (
-                torch.transpose(outputs2, 0, 1).contiguous().view(-1, n_head * d_v1)
-            )
+            outputs1 = outputs1.transpose(0, 1).contiguous().view(-1, n_head * d_v1)
+            outputs2 = outputs2.transpose(0, 1).contiguous().view(-1, n_head * d_v1)
             outputs = torch.cat(
                 [
                     self.proj1(outputs1),
@@ -403,21 +327,19 @@ class MultiHeadAttention(nn.Module):
         return self.layer_norm(outputs + residual), attns_padded
 
 
-#
 class PositionwiseFeedForward(nn.Module):
-    """
-    A position-wise feed forward module.
+    """A position-wise feed forward module.
 
     Projects to a higher-dimensional space before applying ReLU, then projects
     back.
     """
 
-    def __init__(self, d_hid, d_ff, relu_dropout=0.1, residual_dropout=0.1):
-        super(PositionwiseFeedForward, self).__init__()
+    def __init__(self, d_hid, d_ff, relu_dropout: float = 0.1, residual_dropout: float = 0.1):
+        super().__init__()
         self.w_1 = nn.Linear(d_hid, d_ff)
         self.w_2 = nn.Linear(d_ff, d_hid)
 
-        self.layer_norm = LayerNormalization(d_hid)
+        self.layer_norm = nn.LayerNorm(d_hid, eps=1e-3)
         self.relu_dropout = FeatureDropout(relu_dropout)
         self.residual_dropout = FeatureDropout(residual_dropout)
         self.relu = nn.ReLU()
@@ -433,18 +355,15 @@ class PositionwiseFeedForward(nn.Module):
         return self.layer_norm(output + residual)
 
 
-#
 class PartitionedPositionwiseFeedForward(nn.Module):
-    def __init__(
-        self, d_hid, d_ff, d_positional, relu_dropout=0.1, residual_dropout=0.1
-    ):
+    def __init__(self, d_hid, d_ff, d_positional, relu_dropout: float = 0.1, residual_dropout: float = 0.1):
         super().__init__()
         self.d_content = d_hid - d_positional
         self.w_1c = nn.Linear(self.d_content, d_ff // 2)
         self.w_1p = nn.Linear(d_positional, d_ff // 2)
         self.w_2c = nn.Linear(d_ff // 2, self.d_content)
         self.w_2p = nn.Linear(d_ff // 2, d_positional)
-        self.layer_norm = LayerNormalization(d_hid)
+        self.layer_norm = nn.LayerNorm(d_hid, eps=1e-3)
         self.relu_dropout = FeatureDropout(relu_dropout)
         self.residual_dropout = FeatureDropout(residual_dropout)
         self.relu = nn.ReLU()
@@ -468,7 +387,6 @@ class PartitionedPositionwiseFeedForward(nn.Module):
         return self.layer_norm(output + residual)
 
 
-#
 class MultiLevelEmbedding(nn.Module):
     def __init__(
         self,
@@ -476,10 +394,10 @@ class MultiLevelEmbedding(nn.Module):
         d_embedding,
         hparams,
         d_positional=None,
-        max_len=300,
-        normalize=True,
-        dropout=0.1,
-        timing_dropout=0.0,
+        max_len: int = 300,
+        normalize: bool = True,
+        dropout: float = 0.1,
+        timing_dropout: float = 0.0,
         emb_dropouts_list=None,
         extra_content_dropout=None,
         word_table_np=None,
@@ -528,13 +446,12 @@ class MultiLevelEmbedding(nn.Module):
                     num_embeddings, self.d_content - self.pretrain_dim, **kwargs
                 )
             embs.append(emb)
-            emb_dropout = FeatureDropout(emb_dropout)
-            emb_dropouts.append(emb_dropout)
+            emb_dropouts.append(FeatureDropout(emb_dropout))
 
         if word_table_np is not None:
-            self.pretrain_emb = nn.Embedding(word_table_np.shape[0], self.pretrain_dim)
-            self.pretrain_emb.weight.data.copy_(torch.from_numpy(word_table_np))
-            self.pretrain_emb.weight.requires_grad_(False)
+            self.pretrain_emb = nn.Embedding.from_pretrained(
+                torch.from_numpy(word_table_np), freeze=True
+            )
             self.pretrain_emb_dropout = FeatureDropout(0.33)
 
         self.embs = nn.ModuleList(embs)
@@ -546,18 +463,18 @@ class MultiLevelEmbedding(nn.Module):
             self.extra_content_dropout = None
 
         if normalize:
-            self.layer_norm = LayerNormalization(d_embedding)
+            self.layer_norm = nn.LayerNorm(d_embedding, eps=1e-3)
         else:
-            self.layer_norm = lambda x: x
+            self.layer_norm = nn.Identity()
 
         self.dropout = FeatureDropout(dropout)
         self.timing_dropout = FeatureDropout(timing_dropout)
 
-        # Learned embeddings
+        # Learned positional embeddings.
         self.position_table = nn.Parameter(
-            torch_t.FloatTensor(max_len, self.d_positional)
+            torch.empty(max_len, self.d_positional, device=DEVICE)
         )
-        init.normal_(self.position_table)
+        nn.init.normal_(self.position_table)
 
     def forward(self, xs, pre_words_idxs, batch_idxs, extra_content_annotations=None):
         content_annotations = [
@@ -590,7 +507,7 @@ class MultiLevelEmbedding(nn.Module):
                     [content_annotations, extra_content_annotations], dim=-1
                 )
             else:
-                content_annotations += extra_content_annotations
+                content_annotations = content_annotations + extra_content_annotations
 
         timing_signal = torch.cat(
             [self.position_table[:seq_len, :] for seq_len in batch_idxs.seq_lens_np],
@@ -598,7 +515,7 @@ class MultiLevelEmbedding(nn.Module):
         )
         timing_signal = self.timing_dropout(timing_signal, batch_idxs)
 
-        # Combine the content and timing signals
+        # Combine the content and timing signals.
         if self.hparams.partitioned:
             if self.partitioned:
                 annotations = torch.cat([content_annotations, timing_signal], 1)
@@ -613,20 +530,17 @@ class MultiLevelEmbedding(nn.Module):
         return annotations, content_annotations, timing_signal, batch_idxs
 
 
-#
-
-
 class CharacterLSTM(nn.Module):
     def __init__(
         self,
         num_embeddings,
         d_embedding,
         d_out,
-        char_dropout=0.0,
-        normalize=False,
+        char_dropout: float = 0.0,
+        normalize: bool = False,
         **kwargs
     ):
-        super(CharacterLSTM, self).__init__()
+        super().__init__()
 
         self.d_embedding = d_embedding
         self.d_out = d_out
@@ -640,18 +554,16 @@ class CharacterLSTM(nn.Module):
 
         if normalize:
             print("This experiment: layer-normalizing after character LSTM")
-            self.layer_norm = LayerNormalization(self.d_out, affine=False)
+            self.layer_norm = nn.LayerNorm(self.d_out, elementwise_affine=False, eps=1e-3)
         else:
-            self.layer_norm = lambda x: x
+            self.layer_norm = nn.Identity()
 
     def forward(self, chars_padded_np, word_lens_np, batch_idxs):
         # copy to ensure nonnegative stride for successful transfer to pytorch
         decreasing_idxs_np = np.argsort(word_lens_np)[::-1].copy()
-        decreasing_idxs_torch = from_numpy(decreasing_idxs_np)
-        decreasing_idxs_torch.requires_grad_(False)
+        decreasing_idxs_torch = torch.from_numpy(decreasing_idxs_np).to(DEVICE)
 
         chars_padded = from_numpy(chars_padded_np[decreasing_idxs_np])
-        chars_padded.requires_grad_(False)
         word_lens = from_numpy(word_lens_np[decreasing_idxs_np])
 
         inp_sorted = nn.utils.rnn.pack_padded_sequence(
@@ -664,7 +576,7 @@ class CharacterLSTM(nn.Module):
 
         lstm_out = torch.cat([lstm_out[0], lstm_out[1]], -1)
 
-        # Undo sorting by decreasing word length
+        # Undo sorting by decreasing word length.
         res = torch.zeros_like(lstm_out)
         res.index_copy_(0, decreasing_idxs_torch, lstm_out)
 
@@ -673,29 +585,30 @@ class CharacterLSTM(nn.Module):
 
 
 def get_elmo_class():
-    # Avoid a hard dependency by only importing Elmo if it's being used
+    # Avoid a hard dependency by only importing Elmo if it's being used.
     from allennlp.modules.elmo import Elmo
 
     class ModElmo(Elmo):
         def forward(self, inputs):
-            """
-            Unlike Elmo.forward, return vector representations for bos/eos tokens
+            """Unlike Elmo.forward, return vectors for bos/eos tokens.
 
-            This modified version does not support extra tensor dimensions
+            This modified version does not support extra tensor dimensions.
 
             Parameters
             ----------
-            inputs : ``torch.autograd.Variable``
-                Shape ``(batch_size, timesteps, 50)`` of character ids representing the current batch.
+            inputs : torch.Tensor
+                Shape ``(batch_size, timesteps, 50)`` of character ids
+                representing the current batch.
 
             Returns
             -------
             Dict with keys:
-            ``'elmo_representations'``: ``List[torch.autograd.Variable]``
-                A ``num_output_representations`` list of ELMo representations for the input sequence.
-                Each representation is shape ``(batch_size, timesteps + 2, embedding_dim)``
-            ``'mask'``:  ``torch.autograd.Variable``
-                Shape ``(batch_size, timesteps + 2)`` long tensor with sequence mask.
+            ``'elmo_representations'``: list of ``torch.Tensor``
+                A ``num_output_representations`` list of ELMo representations
+                for the input sequence. Each representation is shape
+                ``(batch_size, timesteps + 2, embedding_dim)``.
+            ``'mask'``: ``torch.Tensor``
+                Shape ``(batch_size, timesteps + 2)`` long tensor with mask.
             """
             # reshape the input if needed
             original_shape = inputs.size()
@@ -711,33 +624,24 @@ def get_elmo_class():
             # compute the elmo representations
             representations = []
             for i in range(len(self._scalar_mixes)):
-                scalar_mix = getattr(self, "scalar_mix_{}".format(i))
+                scalar_mix = getattr(self, f"scalar_mix_{i}")
                 representation_with_bos_eos = scalar_mix(
                     layer_activations, mask_with_bos_eos
                 )
                 # We don't remove bos/eos here!
                 representations.append(self._dropout(representation_with_bos_eos))
 
-            mask = mask_with_bos_eos
-            elmo_representations = representations
-
-            return {"elmo_representations": elmo_representations, "mask": mask}
+            return {
+                "elmo_representations": representations,
+                "mask": mask_with_bos_eos,
+            }
 
     return ModElmo
 
 
 def get_xlnet(xlnet_model, xlnet_do_lower_case):
-    # Avoid a hard dependency on BERT by only importing it if it's being used
-    from pytorch_transformers import (
-        WEIGHTS_NAME,
-        XLNetModel,
-        XLMConfig,
-        XLMForSequenceClassification,
-        XLMTokenizer,
-        XLNetConfig,
-        XLNetForSequenceClassification,
-        XLNetTokenizer,
-    )
+    # Avoid a hard dependency on XLNet by only importing it if it's being used.
+    from transformers import XLNetModel, XLNetTokenizer
 
     tokenizer = XLNetTokenizer.from_pretrained(
         xlnet_model, do_lower_case=xlnet_do_lower_case
@@ -748,8 +652,8 @@ def get_xlnet(xlnet_model, xlnet_do_lower_case):
 
 
 def get_bert(bert_model_path, bert_do_lower_case):
-    # Avoid a hard dependency on BERT by only importing it if it's being used
-    from pytorch_pretrained_bert import BertTokenizer, BertModel
+    # Avoid a hard dependency on BERT by only importing it if it's being used.
+    from transformers import BertModel, BertTokenizer
 
     tokenizer = BertTokenizer.from_pretrained(
         bert_model_path, do_lower_case=bert_do_lower_case
@@ -759,48 +663,28 @@ def get_bert(bert_model_path, bert_do_lower_case):
 
 
 class BiAAttention(nn.Module):
-    """
-    Bi-Affine attention layer.
-    """
+    """Bi-Affine attention layer."""
 
     def __init__(self, hparams):
-        super(BiAAttention, self).__init__()
+        super().__init__()
         self.hparams = hparams
 
         self.weight = nn.Parameter(
-            torch_t.FloatTensor(hparams.d_biaffine + 1, hparams.d_biaffine + 1)
+            torch.empty(hparams.d_biaffine + 1, hparams.d_biaffine + 1, device=DEVICE)
         )
         nn.init.xavier_uniform_(self.weight)
 
     def forward(self, input_d, input_e):
+        ones_d = torch.ones(input_d.size(0), 1, device=input_d.device)
+        ones_e = torch.ones(input_e.size(0), 1, device=input_e.device)
 
         score = torch.matmul(
-            torch.cat(
-                [
-                    input_d,
-                    torch_t.FloatTensor(input_d.size(0), 1)
-                    .fill_(1)
-                    .requires_grad_(False),
-                ],
-                dim=1,
-            ),
+            torch.cat([input_d, ones_d], dim=1),
             self.weight,
         )
         score1 = torch.matmul(
             score,
-            torch.transpose(
-                torch.cat(
-                    [
-                        input_e,
-                        torch_t.FloatTensor(input_e.size(0), 1)
-                        .fill_(1)
-                        .requires_grad_(False),
-                    ],
-                    dim=1,
-                ),
-                0,
-                1,
-            ),
+            torch.cat([input_e, ones_e], dim=1).t(),
         )
 
         return score1
@@ -811,16 +695,18 @@ class Encoder(nn.Module):
         self,
         hparams,
         embedding,
-        num_layers=1,
-        num_heads=2,
-        d_kv=32,
-        d_ff=1024,
+        num_layers: int = 1,
+        num_heads: int = 2,
+        d_kv: int = 32,
+        d_ff: int = 1024,
         d_positional=None,
-        relu_dropout=0.1,
-        residual_dropout=0.1,
-        attention_dropout=0.1,
+        relu_dropout: float = 0.1,
+        residual_dropout: float = 0.1,
+        attention_dropout: float = 0.1,
     ):
         super().__init__()
+        # Stored in a plain list so the embedding is not re-registered here; it
+        # is owned (and serialized) by the top-level ChartParser.
         self.embedding_container = [embedding]
         d_model = embedding.d_embedding
         self.hparams = hparams
@@ -856,8 +742,8 @@ class Encoder(nn.Module):
                     residual_dropout=residual_dropout,
                 )
 
-            self.add_module("attn_{}".format(i), attn)
-            self.add_module("ff_{}".format(i), ff)
+            self.add_module(f"attn_{i}", attn)
+            self.add_module(f"ff_{i}", ff)
 
             self.stacks.append((attn, ff))
 
@@ -893,7 +779,7 @@ class Encoder(nn.Module):
             )
 
             res = torch.cat(
-                [res_pad[i, : seq_len[i].data, :] for i in range(seq_len.size(0))],
+                [res_pad[i, : seq_len[i], :] for i in range(seq_len.size(0))],
                 dim=0,
             )
             res = self.out_dropout(res, batch_idxs)
@@ -903,7 +789,7 @@ class Encoder(nn.Module):
 
 class SpanRep(nn.Module):
     def __init__(self, hparams):
-        super(SpanRep, self).__init__()
+        super().__init__()
 
         self.dropout_out = nn.Dropout(p=0.33)
         self.hparams = hparams
@@ -915,8 +801,8 @@ class SpanRep(nn.Module):
         output = self.dropout_out(output)
         span_h = self.f_span_h(output)
         span_c = self.f_span_c(output)
-        span_h = nn.functional.relu(span_h)
-        span_c = nn.functional.relu(span_c)
+        span_h = F.relu(span_h)
+        span_c = F.relu(span_c)
         span = torch.cat([span_h, span_c], dim=0)
         span = self.dropout_out(span)
         span_h, span_c = span.chunk(2, 0)
@@ -1013,7 +899,6 @@ class ChartParser(nn.Module):
             self.project_elmo = nn.Linear(d_elmo_annotations, ex_dim, bias=False)
 
         if hparams.use_xlnet:
-
             self.xlnet_tokenizer, self.xlnet = get_xlnet(
                 hparams.xlnet_model, hparams.xlnet_do_lower_case
             )
@@ -1024,7 +909,7 @@ class ChartParser(nn.Module):
             else:
                 self.bert_transliterate = None
 
-            d_xlnet_annotations = self.xlnet.d_model
+            d_xlnet_annotations = self.xlnet.config.d_model
             self.xlnet_max_len = 512
 
             self.project_xlnet = nn.Linear(d_xlnet_annotations, ex_dim, bias=False)
@@ -1040,8 +925,8 @@ class ChartParser(nn.Module):
             else:
                 self.bert_transliterate = None
 
-            d_bert_annotations = self.bert.pooler.dense.in_features
-            self.bert_max_len = self.bert.embeddings.position_embeddings.num_embeddings
+            d_bert_annotations = self.bert.config.hidden_size
+            self.bert_max_len = self.bert.config.max_position_embeddings
 
             if hparams.use_bert_only:
                 self.project_bert = nn.Linear(
@@ -1050,7 +935,6 @@ class ChartParser(nn.Module):
             else:
                 self.project_bert = nn.Linear(d_bert_annotations, ex_dim, bias=False)
         if not hparams.use_bert_only:
-
             if hparams.embedding_type != "random" and hparams.use_words:
                 embedd_dict, embedd_dim = utils.load_embedding_dict(
                     hparams.embedding_type, hparams.embedding_path
@@ -1067,9 +951,8 @@ class ChartParser(nn.Module):
                         ).astype(np.float32)
                         oov += 1
                     table[index, :embedd_dim] = embedding
-                print("oov: %d" % oov)
+                print(f"oov: {oov}")
                 word_table_np = table
-                # self.project_pretrain = nn.Linear(embedd_dim, self.d_content, bias=False)
             else:
                 word_table_np = None
 
@@ -1106,7 +989,7 @@ class ChartParser(nn.Module):
 
         self.f_label = nn.Sequential(
             nn.Linear(hparams.d_model, hparams.d_label_hidden),
-            LayerNormalization(hparams.d_label_hidden),
+            nn.LayerNorm(hparams.d_label_hidden, eps=1e-3),
             nn.ReLU(),
             nn.Linear(hparams.d_label_hidden, label_vocab.size),
         )
@@ -1115,11 +998,9 @@ class ChartParser(nn.Module):
         self.attention_1 = BiAAttention(hparams)
         self.spanrep = SpanRep(hparams)
 
-        self.loss_fun = torch.nn.CrossEntropyLoss(reduction="sum")
-        self.softmax = nn.Softmax(dim=1)
+        self.loss_fun = nn.CrossEntropyLoss(reduction="sum")
 
-        if use_cuda:
-            self.cuda()
+        self.to(DEVICE)
 
     @property
     def model(self):
@@ -1129,49 +1010,32 @@ class ChartParser(nn.Module):
     def from_spec(cls, spec, model):
         spec = spec.copy()
         hparams = spec["hparams"]
-        if "sentence_max_len" not in hparams:
-            hparams["sentence_max_len"] = 300
-        if "use_elmo" not in hparams:
-            hparams["use_elmo"] = False
-        if "elmo_dropout" not in hparams:
-            hparams["elmo_dropout"] = 0.5
-        if "const_lada" not in hparams:
-            hparams["const_lada"] = 0.5
-        if "use_bert" not in hparams:
-            hparams["use_bert"] = False
-        if "use_bert_only" not in hparams:
-            hparams["use_bert_only"] = False
-        if "bert_model_path" not in hparams:
-            hparams["bert_model_path"] = "large-uncased"
-        if "bert_do_lower_case" not in hparams:
-            hparams["bert_do_lower_case"] = False
-        if "bert_transliterate" not in hparams:
-            hparams["bert_transliterate"] = ""
-
-        if "use_xlnet" not in hparams:
-            hparams["use_xlnet"] = False
-        if "xlnet_model" not in hparams:
-            hparams["xlnet_model"] = "xlnet-large-cased"
-        if "xlnet_do_lower_case" not in hparams:
-            hparams["xlnet_do_lower_case"] = False
-        if "pad_left" not in hparams:
-            hparams["pad_left"] = False
+        # Backfill defaults that may be absent from older savefiles.
+        hparams.setdefault("sentence_max_len", 300)
+        hparams.setdefault("use_elmo", False)
+        hparams.setdefault("elmo_dropout", 0.5)
+        hparams.setdefault("const_lada", 0.5)
+        hparams.setdefault("use_bert", False)
+        hparams.setdefault("use_bert_only", False)
+        hparams.setdefault("bert_model_path", "large-uncased")
+        hparams.setdefault("bert_do_lower_case", False)
+        hparams.setdefault("bert_transliterate", "")
+        hparams.setdefault("use_xlnet", False)
+        hparams.setdefault("xlnet_model", "xlnet-large-cased")
+        hparams.setdefault("xlnet_do_lower_case", False)
+        hparams.setdefault("pad_left", False)
 
         spec["hparams"] = makehp.HParams(**hparams)
         res = cls(**spec)
-        if use_cuda:
-            res.cpu()
         if not hparams["use_elmo"]:
             res.load_state_dict(model)
         else:
             state = {k: v for k, v in res.state_dict().items() if k not in model}
             state.update(model)
             res.load_state_dict(state)
-        if use_cuda:
-            res.cuda()
         return res
 
-    def split_batch(self, sentences, golds, subbatch_max_tokens=3000):
+    def split_batch(self, sentences, golds, subbatch_max_tokens: int = 3000):
         lens = [len(sentence) + 2 for sentence in sentences]
 
         lens = np.asarray(lens, dtype=int)
@@ -1205,7 +1069,7 @@ class ChartParser(nn.Module):
 
         # packed_len: \sum_i{len(sentence_i) + 2}
         # [(START, START)] + sentence + [(STOP, STOP)]
-        packed_len = sum([(len(sentence) + 2) for sentence in sentences])
+        packed_len = sum((len(sentence) + 2) for sentence in sentences)
 
         i = 0
         tag_idxs = np.zeros(packed_len, dtype=int)
@@ -1234,10 +1098,9 @@ class ChartParser(nn.Module):
             "words": word_idxs,
         }
         emb_idxs = [
-            from_numpy(emb_idxs_map[emb_type]).requires_grad_(False)
-            for emb_type in self.emb_types
+            from_numpy(emb_idxs_map[emb_type]) for emb_type in self.emb_types
         ]
-        pre_words_idxs = from_numpy(word_idxs).requires_grad_(False)
+        pre_words_idxs = from_numpy(word_idxs)
 
         extra_content_annotations_list = []
         extra_content_annotations = None
@@ -1289,7 +1152,7 @@ class ChartParser(nn.Module):
             ELMO_CHAR_PAD = 260
 
             # Sentence start/stop tokens are added inside the ELMo module
-            max_sentence_len = max([(len(sentence)) for sentence in sentences])
+            max_sentence_len = max(len(sentence) for sentence in sentences)
             max_word_len = 50
             char_idxs_encoder = np.zeros(
                 (len(sentences), max_sentence_len, max_word_len), dtype=int
@@ -1311,7 +1174,7 @@ class ChartParser(nn.Module):
                     # +1 for masking (everything that stays 0 is past the end of the sentence)
                     char_idxs_encoder[snum, wordnum, :] += 1
 
-            char_idxs_encoder = from_numpy(char_idxs_encoder).requires_grad_(False)
+            char_idxs_encoder = from_numpy(char_idxs_encoder)
 
             elmo_out = self.elmo.forward(char_idxs_encoder)
             elmo_rep0 = elmo_out["elmo_representations"][0]
@@ -1400,13 +1263,12 @@ class ChartParser(nn.Module):
             all_word_end_mask = from_numpy(
                 np.ascontiguousarray(all_word_end_mask[:, :subword_max_len])
             )
-            all_encoder_layers, _ = self.bert(
+            bert_outputs = self.bert(
                 all_input_ids, attention_mask=all_input_mask
             )
-            del _
 
-            # (snum, subword_max_len, 1024)
-            features = all_encoder_layers[-1]
+            # (snum, subword_max_len, hidden_size)
+            features = bert_outputs.last_hidden_state
 
             if self.encoder is not None:
                 features_packed = features.masked_select(
@@ -1432,9 +1294,6 @@ class ChartParser(nn.Module):
                 word_start_mask = []
                 word_end_mask = []
 
-                # tokens.append("[CLS]")
-                # word_start_mask.append(1)
-                # word_end_mask.append(1)
                 if not self.hparams.pad_left:
                     tokens.append(self.xlnet_tokenizer.cls_token)
                     word_start_mask.append(1)
@@ -1539,8 +1398,7 @@ class ChartParser(nn.Module):
             transformer_outputs = self.xlnet(
                 all_input_ids, attention_mask=all_input_mask
             )
-            # features = all_encoder_layers[-1]
-            features = transformer_outputs[0]
+            features = transformer_outputs.last_hidden_state
 
             features_packed = features.masked_select(
                 all_word_end_mask.to(torch.bool).unsqueeze(-1)
@@ -1550,7 +1408,6 @@ class ChartParser(nn.Module):
             extra_content_annotations = self.project_xlnet(features_packed)
 
         if self.encoder is not None:
-
             if len(extra_content_annotations_list) > 1:
                 if self.hparams.use_cat:
                     extra_content_annotations = torch.cat(
@@ -1607,7 +1464,7 @@ class ChartParser(nn.Module):
         )
 
         loss = 0
-        trees = []
+        trees_out = []
         for i, (start, end) in enumerate(zip(fp_startpoints, fp_endpoints)):
             h_span_l = h_span_left[start:end, :]
             h_span_r = h_span_right[start:end, :]
@@ -1615,12 +1472,12 @@ class ChartParser(nn.Module):
             h_label_r = h_label_right[start:end, :]
 
             att = self.attention(h_span_l, h_span_r)
-            neg_inf = torch.full(att.size(), -1e18).cuda().requires_grad_(False)
+            neg_inf = torch.full(att.shape, -1e18, device=att.device)
             att = torch.triu(att, diagonal=1) + torch.tril(neg_inf)
 
             lbound_att = att.transpose(0, 1)[1:]
             lbound_pred = torch.argmax(lbound_att, dim=1)
-            lbound_pred_list = [-1] + lbound_pred.cpu().data.numpy().tolist()
+            lbound_pred_list = [-1] + lbound_pred.cpu().numpy().tolist()
 
             if is_train:
                 i_pred, j_pred = self.get_spans_by_lbound(
@@ -1634,12 +1491,14 @@ class ChartParser(nn.Module):
                 h_label = h_label_r[j_pred] - h_label_l[i_pred]
                 label_scores = self.f_label(h_label)
                 label_loss = self.loss_fun(
-                    label_scores, from_numpy(np.array(label_gold)).requires_grad_(False)
+                    label_scores,
+                    torch.tensor(label_gold, dtype=torch.long, device=DEVICE),
                 )
 
                 lbound_gold = [leaf.lbound for leaf in golds[i].leaves()]
                 lbound_loss = self.loss_fun(
-                    lbound_att, from_numpy(np.array(lbound_gold)).requires_grad_(False)
+                    lbound_att,
+                    torch.tensor(lbound_gold, dtype=torch.long, device=DEVICE),
                 )
 
                 loss = loss + lbound_loss + label_loss
@@ -1647,12 +1506,12 @@ class ChartParser(nn.Module):
                 tree = self.decode_tree_by_lbound(
                     lbound_pred_list, h_label_l, h_label_r, sentences[i]
                 )
-                trees.append(tree)
+                trees_out.append(tree)
 
         if is_train:
             return None, loss
         else:
-            return trees, None
+            return trees_out, None
 
     def get_spans_by_lbound(self, lbound, left, right):
         included_i = [0] * (2 * len(lbound) + 5)
@@ -1686,9 +1545,9 @@ class ChartParser(nn.Module):
         h_label = h_rightspan[j_bound] - h_leftspan[i_bound]
         label_scores = self.f_label(h_label)
         label_index = torch.argmax(label_scores, dim=1)
-        label_index = label_index.cpu().data.numpy().tolist()
+        label_index = label_index.cpu().numpy().tolist()
         root_label_index = (
-            (torch.argmax(label_scores[:1, 1:], dim=1) + 1).cpu().data.numpy().tolist()
+            (torch.argmax(label_scores[:1, 1:], dim=1) + 1).cpu().numpy().tolist()
         )
         label_index[0] = root_label_index[0]
 

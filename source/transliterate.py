@@ -1,3 +1,7 @@
+"""Transliteration helpers for undoing Buckwalter/Hebrew encodings."""
+
+from __future__ import annotations
+
 BUCKWALTER_MAP = {
     "'": "\u0621",
     "|": "\u0622",
@@ -125,31 +129,30 @@ HEBREW_UNESCAPE = {
 }
 
 
-def arabic(inp):
-    """
-    Undo Buckwalter transliteration
+def arabic(inp: str) -> str:
+    """Undo Buckwalter transliteration.
 
     See: http://languagelog.ldc.upenn.edu/myl/ldc/morph/buckwalter.html
 
-    This code inspired by:
+    Inspired by:
     https://github.com/dlwh/epic/blob/master/src/main/scala/epic/util/ArabicNormalization.scala
     """
     return "".join(
-        BUCKWALTER_MAP.get(char, char) for char in BUCKWALTER_UNESCAPE.get(inp, inp)
+        BUCKWALTER_MAP.get(char, char)
+        for char in BUCKWALTER_UNESCAPE.get(inp, inp)
     )
 
 
-def hebrew(inp):
-    """
-    Undo Hebrew transliteration
+def hebrew(inp: str) -> str:
+    """Undo Hebrew transliteration.
 
     See: http://www.phil.uu.nl/ozsl/articles/simaan02.pdf
 
-    This code inspired by:
+    Inspired by:
     https://github.com/habeanf/yap/blob/b57502364b73ef78f3510eb890319ae268eeacca/nlp/parser/xliter8/types.go
     """
     out = "".join(HEBREW_MAP.get(char, char) for char in HEBREW_UNESCAPE.get(inp, inp))
-    if out and (out[-1] in HEBREW_SUFFIX_MAP):
+    if out and out[-1] in HEBREW_SUFFIX_MAP:
         out = out[:-1] + HEBREW_SUFFIX_MAP[out[-1]]
     return out
 

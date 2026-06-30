@@ -1,45 +1,48 @@
+"""A small bidirectional vocabulary container."""
+
+from __future__ import annotations
+
 import collections
+from typing import Any
 
 
-class Vocabulary(object):
-    def __init__(self):
-        self.frozen = False
-        self.values = []
-        self.indices = {}
-        self.counts = collections.defaultdict(int)
+class Vocabulary:
+    def __init__(self) -> None:
+        self.frozen: bool = False
+        self.values: list[Any] = []
+        self.indices: dict[Any, int] = {}
+        self.counts: collections.defaultdict[Any, int] = collections.defaultdict(int)
 
     @property
-    def size(self):
+    def size(self) -> int:
         return len(self.values)
 
-    def value(self, index):
+    def value(self, index: int) -> Any:
         assert 0 <= index < len(self.values)
         return self.values[index]
 
-    def index(self, value):
+    def index(self, value: Any) -> int:
         if not self.frozen:
             self.counts[value] += 1
 
         if value in self.indices:
             return self.indices[value]
 
-        elif not self.frozen:
+        if not self.frozen:
             self.values.append(value)
             self.indices[value] = len(self.values) - 1
             return self.indices[value]
 
-        else:
-            raise ValueError("Unknown value: {}".format(value))
+        raise ValueError(f"Unknown value: {value}")
 
-    def index_or_unk(self, value, unk_value):
+    def index_or_unk(self, value: Any, unk_value: Any) -> int:
         assert self.frozen
         if value in self.indices:
             return self.indices[value]
-        else:
-            return self.indices[unk_value]
+        return self.indices[unk_value]
 
-    def count(self, value):
+    def count(self, value: Any) -> int:
         return self.counts[value]
 
-    def freeze(self):
+    def freeze(self) -> None:
         self.frozen = True
