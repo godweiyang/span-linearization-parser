@@ -120,6 +120,9 @@ class InternalParseNode(ParseNode):
             tree = InternalTreebankNode(sublabel, [tree])
         return tree
 
+    def pred_linearize(self) -> str:
+        return self.convert().linearize()
+
     def enclosing(self, left, right):
         assert self.left <= left < right <= self.right
         for child in self.children:
@@ -180,8 +183,16 @@ class LeafParseNode(ParseNode):
             self.rlabel,
         )
 
+    def pred_linearize(self) -> str:
+        return self.convert().linearize()
+
 
 def load_trees(path, strip_top: bool = True):
+    """Load S-expression trees from ``path`` and attach left/right bounds.
+
+    The bound annotations drive the span-based linearization target used by
+    the parser during training and inference.
+    """
     with open(path) as infile:
         treebank = infile.read()
 
@@ -250,10 +261,9 @@ def load_trees(path, strip_top: bool = True):
                 assert len(tree.children) == 1
                 trees[i] = tree.children[0]
 
-    def process_NONE(tree):
+    def process_none(tree):
         if isinstance(tree, LeafTreebankNode):
-            label = tree.tag
-            if label == "-NONE-":
+            if tree.tag == "-NONE-":
                 return None
             return tree
 
@@ -262,7 +272,7 @@ def load_trees(path, strip_top: bool = True):
         if label == "-NONE-":
             return None
         for node in tree.children:
-            new_node = process_NONE(node)
+            new_node = process_none(node)
             if new_node is not None:
                 tr.append(new_node)
         if tr == []:
@@ -274,10 +284,8 @@ def load_trees(path, strip_top: bool = True):
             return get_lbound(tree.children[0], is_right_child)
 
         lbounds = []
-        l = tree.left
-        r = tree.right
         if not is_right_child:
-            lbounds = [l]
+            lbounds = [tree.left]
 
         if isinstance(tree, LeafTreebankNode):
             return lbounds
@@ -295,7 +303,6 @@ def load_trees(path, strip_top: bool = True):
         stack_j = [0] * (2 * len(lbound) + 5)
         stack_f = [0] * (2 * len(lbound) + 5)
         stack_idx = 1
-        idx = 0
         stack_i[1] = 0
         stack_j[1] = len(lbound) - 1
         stack_f[1] = 1
@@ -307,7 +314,6 @@ def load_trees(path, strip_top: bool = True):
             if f == 1:
                 rbound.append(j)
             stack_idx -= 1
-            idx += 1
             if i + 1 < j:
                 for k in range(j - 1, i, -1):
                     if lbound[k] <= i:
@@ -345,8 +351,8 @@ def load_trees(path, strip_top: bool = True):
         return InternalTreebankNode(label, tr)
 
     new_trees = []
-    for i, tree in enumerate(trees):
-        new_tree = process_NONE(tree)
+    for tree in trees:
+        new_tree = process_none(tree)
         lbounds = get_lbound(new_tree)
         rbounds = get_rbound(lbounds, 0, len(lbounds))
         new_tree = process_bound(new_tree.convert(), new_tree, lbounds, rbounds)

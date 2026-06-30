@@ -1,52 +1,59 @@
+"""Command-line entry point: ``python -m span_parser.cli <train|test|parse> ...``"""
+
+from __future__ import annotations
+
 import argparse
 import itertools
-import os.path
 import time
-import sys
-
-import torch
-import torch.optim.lr_scheduler
+from pathlib import Path
 
 import numpy as np
-import math
-import evaluate
-import trees
-import vocabulary
-import makehp
-import Lparser
-import utils
-import json
+import torch
 
-tokens = Lparser
+from .config import HParams
+from .constants import (
+    CHAR_START_SENTENCE,
+    CHAR_START_WORD,
+    CHAR_STOP_SENTENCE,
+    CHAR_STOP_WORD,
+    CHAR_UNK,
+    START,
+    STOP,
+    TAG_UNK,
+    UNK,
+)
+from .data import trees as trees_mod
+from .data.vocabulary import Vocabulary
+from .evaluation.evalb import evalb
+from .model.parser import ChartParser
+from .model.tensor import DEVICE
 
 
 def torch_load(load_path):
-    if Lparser.use_cuda:
-        return torch.load(load_path)
-    else:
-        return torch.load(load_path, map_location=lambda storage, location: storage)
+    """Load a checkpoint onto the active device (CPU or CUDA)."""
+    return torch.load(load_path, map_location=DEVICE)
 
 
-def format_elapsed(start_time):
+def format_elapsed(start_time: float) -> str:
     elapsed_time = int(time.time() - start_time)
     minutes, seconds = divmod(elapsed_time, 60)
     hours, minutes = divmod(minutes, 60)
     days, hours = divmod(hours, 24)
-    elapsed_string = "{}h{:02}m{:02}s".format(hours, minutes, seconds)
+    elapsed_string = f"{hours}h{minutes:02d}m{seconds:02d}s"
     if days > 0:
-        elapsed_string = "{}d{}".format(days, elapsed_string)
+        elapsed_string = f"{days}d{elapsed_string}"
     return elapsed_string
 
 
-def make_hparams():
-    return makehp.HParams(
-        max_len_train=0,  # no length limit
-        max_len_dev=0,  # no length limit
+def make_hparams() -> HParams:
+    return HParams(
+        max_len_train=0,          # no length limit
+        max_len_dev=0,            # no length limit
         sentence_max_len=300,
         learning_rate=0.0008,
         learning_rate_warmup_steps=160,
-        clip_grad_norm=0.0,  # no clipping
-        step_decay=True,  # note that disabling step decay is not implemented
+        clip_grad_norm=0.0,       # no clipping
+        step_decay=True,          # note that disabling step decay is not implemented
         step_decay_factor=0.5,
         step_decay_patience=5,
         partitioned=True,
@@ -75,7 +82,7 @@ def make_hparams():
         # ['glove','sskip','random']
         embedding_type="glove",
         embedding_path="./data/glove/glove.gz",
-        punctuation="." "``" "''" ":" ",",
+        punctuation=".``''" + ":,",
         d_char_emb=64,
         tag_emb_dropout=0.33,
         word_emb_dropout=0.33,
@@ -92,13 +99,18 @@ def make_hparams():
     )
 
 
-def run_train(args, hparams):
+# ---------------------------------------------------------------------------
+# Train
+# ---------------------------------------------------------------------------
+
+
+def run_train(args, hparams: HParams):
     if args.numpy_seed is not None:
-        print("Setting numpy random seed to {}...".format(args.numpy_seed))
+        print(f"Setting numpy random seed to {args.numpy_seed}...")
         np.random.seed(args.numpy_seed)
 
     seed_from_numpy = np.random.randint(2147483648)
-    print("Manual seed for pytorch:", seed_from_numpy)
+    print(f"Manual seed for pytorch: {seed_from_numpy}")
     torch.manual_seed(seed_from_numpy)
 
     hparams.set_from_args(args)
@@ -112,25 +124,21 @@ def run_train(args, hparams):
         train_path = args.train_ctb_path
         dev_path = args.dev_ctb_path
 
-    print("Loading training trees from {}...".format(train_path))
-    train_treebank = trees.load_trees(train_path)
+    print(f"Loading training trees from {train_path}...")
+    train_treebank = trees_mod.load_trees(train_path)
     if hparams.max_len_train > 0:
         train_treebank = [
-            tree
-            for tree in train_treebank
-            if len(list(tree.leaves())) <= hparams.max_len_train
+            tree for tree in train_treebank if len(list(tree.leaves())) <= hparams.max_len_train
         ]
-    print("Loaded {:,} training examples.".format(len(train_treebank)))
+    print(f"Loaded {len(train_treebank):,} training examples.")
 
-    print("Loading development trees from {}...".format(dev_path))
-    dev_treebank = trees.load_trees(dev_path)
+    print(f"Loading development trees from {dev_path}...")
+    dev_treebank = trees_mod.load_trees(dev_path)
     if hparams.max_len_dev > 0:
         dev_treebank = [
-            tree
-            for tree in dev_treebank
-            if len(list(tree.leaves())) <= hparams.max_len_dev
+            tree for tree in dev_treebank if len(list(tree.leaves())) <= hparams.max_len_dev
         ]
-    print("Loaded {:,} development examples.".format(len(dev_treebank)))
+    print(f"Loaded {len(dev_treebank):,} development examples.")
 
     print("Processing trees for training...")
     train_parse = [tree.convert() for tree in train_treebank]
@@ -138,17 +146,17 @@ def run_train(args, hparams):
 
     print("Constructing vocabularies...")
 
-    tag_vocab = vocabulary.Vocabulary()
-    tag_vocab.index(Lparser.START)
-    tag_vocab.index(Lparser.STOP)
-    tag_vocab.index(Lparser.TAG_UNK)
+    tag_vocab = Vocabulary()
+    tag_vocab.index(START)
+    tag_vocab.index(STOP)
+    tag_vocab.index(TAG_UNK)
 
-    word_vocab = vocabulary.Vocabulary()
-    word_vocab.index(Lparser.START)
-    word_vocab.index(Lparser.STOP)
-    word_vocab.index(Lparser.UNK)
+    word_vocab = Vocabulary()
+    word_vocab.index(START)
+    word_vocab.index(STOP)
+    word_vocab.index(UNK)
 
-    label_vocab = vocabulary.Vocabulary()
+    label_vocab = Vocabulary()
     label_vocab.index(())
 
     char_set = set()
@@ -157,7 +165,7 @@ def run_train(args, hparams):
         nodes = [tree]
         while nodes:
             node = nodes.pop()
-            if isinstance(node, trees.InternalParseNode):
+            if isinstance(node, trees_mod.InternalParseNode):
                 label_vocab.index(node.label)
                 nodes.extend(reversed(node.children))
             else:
@@ -165,7 +173,7 @@ def run_train(args, hparams):
                 word_vocab.index(node.word)
                 char_set |= set(node.word)
 
-    char_vocab = vocabulary.Vocabulary()
+    char_vocab = Vocabulary()
 
     # If codepoints are small (e.g. Latin alphabet), index by codepoint directly
     highest_codepoint = max(ord(char) for char in char_set)
@@ -175,16 +183,16 @@ def run_train(args, hparams):
         else:
             highest_codepoint = 512
 
-        # This also takes care of constants like tokens.CHAR_PAD
+        # This also takes care of constants like CHAR_PAD
         for codepoint in range(highest_codepoint):
             char_index = char_vocab.index(chr(codepoint))
             assert char_index == codepoint
     else:
-        char_vocab.index(tokens.CHAR_UNK)
-        char_vocab.index(tokens.CHAR_START_SENTENCE)
-        char_vocab.index(tokens.CHAR_START_WORD)
-        char_vocab.index(tokens.CHAR_STOP_WORD)
-        char_vocab.index(tokens.CHAR_STOP_SENTENCE)
+        char_vocab.index(CHAR_UNK)
+        char_vocab.index(CHAR_START_SENTENCE)
+        char_vocab.index(CHAR_START_WORD)
+        char_vocab.index(CHAR_STOP_WORD)
+        char_vocab.index(CHAR_STOP_SENTENCE)
         for char in sorted(char_set):
             char_vocab.index(char)
 
@@ -194,13 +202,12 @@ def run_train(args, hparams):
     char_vocab.freeze()
 
     def print_vocabulary(name, vocab):
-        special = {tokens.START, tokens.STOP, tokens.UNK}
+        special = {START, STOP, UNK}
         print(
-            "{} ({:,}): {}".format(
-                name,
-                vocab.size,
+            f"{name} ({vocab.size:,}): "
+            + str(
                 sorted(value for value in vocab.values if value in special)
-                + sorted(value for value in vocab.values if value not in special),
+                + sorted(value for value in vocab.values if value not in special)
             )
         )
 
@@ -214,11 +221,11 @@ def run_train(args, hparams):
 
     load_path = None
     if load_path is not None:
-        print("Loading parameters from {}".format(load_path))
+        print(f"Loading parameters from {load_path}")
         info = torch_load(load_path)
-        parser = Lparser.ChartParser.from_spec(info["spec"], info["state_dict"])
+        parser = ChartParser.from_spec(info["spec"], info["state_dict"])
     else:
-        parser = Lparser.ChartParser(
+        parser = ChartParser(
             tag_vocab,
             word_vocab,
             label_vocab,
@@ -227,12 +234,8 @@ def run_train(args, hparams):
         )
 
     print("Initializing optimizer...")
-    trainable_parameters = [
-        param for param in parser.parameters() if param.requires_grad
-    ]
-    trainer = torch.optim.Adam(
-        trainable_parameters, lr=1.0, betas=(0.9, 0.98), eps=1e-9
-    )
+    trainable_parameters = [param for param in parser.parameters() if param.requires_grad]
+    trainer = torch.optim.Adam(trainable_parameters, lr=1.0, betas=(0.9, 0.98), eps=1e-9)
     if load_path is not None:
         trainer.load_state_dict(info["trainer"])
 
@@ -248,7 +251,6 @@ def run_train(args, hparams):
         "max",
         factor=hparams.step_decay_factor,
         patience=hparams.step_decay_patience,
-        verbose=True,
     )
 
     def schedule_lr(iteration):
@@ -270,7 +272,7 @@ def run_train(args, hparams):
     model_name = hparams.model_name
     best_dev_processed = 0
 
-    print("This is ", model_name)
+    print(f"This is {model_name}")
     start_time = time.time()
 
     def check_dev(epoch_num):
@@ -283,49 +285,35 @@ def run_train(args, hparams):
         parser.eval()
 
         dev_predicted = []
-
         for dev_start_index in range(0, len(dev_treebank), args.eval_batch_size):
-            subbatch_trees = dev_treebank[
-                dev_start_index : dev_start_index + args.eval_batch_size
-            ]
+            subbatch_trees = dev_treebank[dev_start_index : dev_start_index + args.eval_batch_size]
             subbatch_sentences = [
                 [(leaf.tag, leaf.word) for leaf in tree.leaves()]
                 for tree in subbatch_trees
             ]
 
-            (
-                predicted,
-                _,
-            ) = parser.parse_batch(subbatch_sentences)
-            del _
-
+            predicted, _ = parser.parse_batch(subbatch_sentences)
             dev_predicted.extend([p.convert() for p in predicted])
-        dev_fscore = evaluate.evalb(args.evalb_dir, dev_treebank, dev_predicted)
+        dev_fscore = evalb(args.evalb_dir, dev_treebank, dev_predicted)
 
         print(
-            "\n"
-            "dev-fscore {} "
-            "dev-elapsed {} "
-            "total-elapsed {}".format(
-                dev_fscore, format_elapsed(dev_start_time), format_elapsed(start_time)
-            )
+            f"\ndev-fscore {dev_fscore} "
+            f"dev-elapsed {format_elapsed(dev_start_time)} "
+            f"total-elapsed {format_elapsed(start_time)}"
         )
 
         if dev_fscore.fscore > best_dev_fscore:
             if best_model_path is not None:
-                extensions = [".pt"]
-                for ext in extensions:
-                    path = best_model_path + ext
-                    if os.path.exists(path):
-                        print("Removing previous model file {}...".format(path))
-                        os.remove(path)
+                for ext in (".pt",):
+                    path = Path(best_model_path + ext)
+                    if path.exists():
+                        print(f"Removing previous model file {path}...")
+                        path.unlink()
 
             best_dev_fscore = dev_fscore.fscore
-            best_model_path = "{}_best_dev={:.2f}".format(
-                args.model_path_base, dev_fscore.fscore
-            )
+            best_model_path = f"{args.model_path_base}_best_dev={dev_fscore.fscore:.2f}"
             best_dev_processed = total_processed
-            print("Saving new best model to {}...".format(best_model_path))
+            print(f"Saving new best model to {best_model_path}...")
             torch.save(
                 {
                     "spec": parser.spec,
@@ -350,7 +338,6 @@ def run_train(args, hparams):
 
             batch_loss_value = 0.0
             batch_trees = train_parse[start_index : start_index + args.batch_size]
-
             batch_sentences = [
                 [(leaf.tag, leaf.word) for leaf in tree.leaves()]
                 for tree in batch_trees
@@ -361,11 +348,10 @@ def run_train(args, hparams):
                 _, loss = parser.parse_batch(subbatch_sentences, subbatch_trees)
 
                 loss = loss / len(batch_trees)
-                loss_value = float(loss.data.cpu().numpy())
+                loss_value = loss.item()
                 batch_loss_value += loss_value
                 if loss_value > 0:
                     loss.backward()
-                del loss
                 total_processed += len(subbatch_trees)
                 current_processed += len(subbatch_trees)
 
@@ -376,26 +362,16 @@ def run_train(args, hparams):
             trainer.step()
 
             print(
-                "\r"
-                "epoch {:,} "
-                "batch {:,}/{:,} "
-                "processed {:,} "
-                "batch-loss {:.4f} "
-                "grad-norm {:.4f} "
-                "epoch-elapsed {} "
-                "total-elapsed {}".format(
-                    epoch,
-                    start_index // args.batch_size + 1,
-                    int(np.ceil(len(train_parse) / args.batch_size)),
-                    total_processed,
-                    batch_loss_value,
-                    grad_norm,
-                    format_elapsed(epoch_start_time),
-                    format_elapsed(start_time),
-                ),
+                f"\r"
+                f"epoch {epoch:,} "
+                f"batch {start_index // args.batch_size + 1:,}/{int(np.ceil(len(train_parse) / args.batch_size)):,} "
+                f"processed {total_processed:,} "
+                f"batch-loss {batch_loss_value:.4f} "
+                f"grad-norm {grad_norm:.4f} "
+                f"epoch-elapsed {format_elapsed(epoch_start_time)} "
+                f"total-elapsed {format_elapsed(start_time)}",
                 end="",
             )
-            sys.stdout.flush()
 
             if current_processed >= check_every:
                 current_processed -= check_every
@@ -403,77 +379,73 @@ def run_train(args, hparams):
 
         # adjust learning rate at the end of an epoch
         if hparams.step_decay:
-            if (
-                total_processed // args.batch_size + 1
-            ) > hparams.learning_rate_warmup_steps:
+            if (total_processed // args.batch_size + 1) > hparams.learning_rate_warmup_steps:
                 scheduler.step(best_dev_fscore)
 
 
-def run_test(args):
+# ---------------------------------------------------------------------------
+# Test
+# ---------------------------------------------------------------------------
 
+
+def run_test(args):
     test_path = args.test_ptb_path
 
     if args.dataset == "ctb":
         test_path = args.test_ctb_path
 
-    print("Loading model from {}...".format(args.model_path_base))
+    print(f"Loading model from {args.model_path_base}...")
     assert args.model_path_base.endswith(".pt"), "Only pytorch savefiles supported"
 
     info = torch_load(args.model_path_base)
     assert "hparams" in info["spec"], "Older savefiles not supported"
-    parser = Lparser.ChartParser.from_spec(info["spec"], info["state_dict"])
+    parser = ChartParser.from_spec(info["spec"], info["state_dict"])
     parser.eval()
 
-    print("Loading test trees from {}...".format(test_path))
-    test_treebank = trees.load_trees(test_path)
-    print("Loaded {:,} test examples.".format(len(test_treebank)))
+    print(f"Loading test trees from {test_path}...")
+    test_treebank = trees_mod.load_trees(test_path)
+    print(f"Loaded {len(test_treebank):,} test examples.")
 
     print("Parsing test sentences...")
     start_time = time.time()
 
-    punct_set = "." "``" "''" ":" ","
-
-    parser.eval()
     test_predicted = []
     for start_index in range(0, len(test_treebank), args.eval_batch_size):
         subbatch_trees = test_treebank[start_index : start_index + args.eval_batch_size]
-
         subbatch_sentences = [
             [(leaf.tag, leaf.word) for leaf in tree.leaves()] for tree in subbatch_trees
         ]
 
-        (
-            predicted,
-            _,
-        ) = parser.parse_batch(subbatch_sentences)
-        del _
+        predicted, _ = parser.parse_batch(subbatch_sentences)
         test_predicted.extend([p.convert() for p in predicted])
 
-    test_fscore = evaluate.evalb(args.evalb_dir, test_treebank, test_predicted)
+    test_fscore = evalb(args.evalb_dir, test_treebank, test_predicted)
     print(
-        "test-fscore {} "
-        "test-elapsed {}".format(
-            test_fscore,
-            format_elapsed(start_time),
-        )
+        f"test-fscore {test_fscore} "
+        f"test-elapsed {format_elapsed(start_time)}"
     )
 
 
-def run_parse(args):
+# ---------------------------------------------------------------------------
+# Parse
+# ---------------------------------------------------------------------------
 
-    print("Loading model from {}...".format(args.model_path_base))
+
+def run_parse(args):
+    print(f"Loading model from {args.model_path_base}...")
     assert args.model_path_base.endswith(".pt"), "Only pytorch savefiles supported"
 
     info = torch_load(args.model_path_base)
     assert "hparams" in info["spec"], "Older savefiles not supported"
-    parser = Lparser.ChartParser.from_spec(info["spec"], info["state_dict"])
+    parser = ChartParser.from_spec(info["spec"], info["state_dict"])
     parser.eval()
+
     print("Parsing sentences...")
     with open(args.input_path) as input_file:
         sentences = input_file.readlines()
     sentences = [sentence.split() for sentence in sentences]
 
-    # Parser does not do tagging, so use a dummy tag when parsing from raw text
+    # The parser does not do tagging, so use a dummy tag when parsing raw text.
     if "UNK" in parser.tag_vocab.indices:
         dummy_tag = "UNK"
     else:
@@ -482,24 +454,23 @@ def run_parse(args):
     start_time = time.time()
 
     def save_data(syntree_pred, cun):
-        appent_string = "_" + str(cun) + ".txt"
+        suffix = f"_{cun}.txt"
         if args.output_path_synconst != "-":
-            with open(args.output_path_synconst + appent_string, "w") as output_file:
+            with open(args.output_path_synconst + suffix, "w") as output_file:
                 for tree in syntree_pred:
-                    output_file.write("{}\n".format(tree.pred_linearize()))
-            print("Output written to:", args.output_path_synconst)
+                    output_file.write(f"{tree.pred_linearize()}\n")
+            print(f"Output written to: {args.output_path_synconst}")
 
     syntree_pred = []
     cun = 0
     for start_index in range(0, len(sentences), args.eval_batch_size):
         subbatch_sentences = sentences[start_index : start_index + args.eval_batch_size]
-
         subbatch_sentences = [
             [(dummy_tag, word) for word in sentence] for sentence in subbatch_sentences
         ]
         syntree, _ = parser.parse_batch(subbatch_sentences)
         syntree_pred.extend(syntree)
-        if args.save_per_sentences <= len(syntree_pred) and args.save_per_sentences > 0:
+        if 0 < args.save_per_sentences <= len(syntree_pred):
             save_data(syntree_pred, cun)
             syntree_pred = []
             cun += 1
@@ -508,11 +479,18 @@ def run_parse(args):
         save_data(syntree_pred, cun)
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
 def main():
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers()
 
     hparams = make_hparams()
+
+    # ---- train ----
     subparser = subparsers.add_parser("train")
     subparser.set_defaults(callback=lambda args: run_train(args, hparams))
     hparams.populate_arguments(subparser)
@@ -520,18 +498,13 @@ def main():
     subparser.add_argument("--model-path-base", required=True)
     subparser.add_argument("--embedding-path", required=True)
     subparser.add_argument("--embedding-type", default="random")
-
     subparser.add_argument("--model-name", default="test")
     subparser.add_argument("--evalb-dir", default="./EVALB/")
-
     subparser.add_argument("--dataset", default="ptb")
-
     subparser.add_argument("--train-ptb-path", default="./data/ptb/02-21.10way.clean")
     subparser.add_argument("--dev-ptb-path", default="./data/ptb/22.auto.clean")
-
     subparser.add_argument("--train-ctb-path", default="./data/ctb/train.txt")
     subparser.add_argument("--dev-ctb-path", default="./data/ctb/dev.txt")
-
     subparser.add_argument("--batch-size", type=int, default=250)
     subparser.add_argument("--subbatch-max-tokens", type=int, default=2000)
     subparser.add_argument("--eval-batch-size", type=int, default=30)
@@ -539,6 +512,7 @@ def main():
     subparser.add_argument("--checks-per-epoch", type=int, default=4)
     subparser.add_argument("--print-vocabs", action="store_true")
 
+    # ---- test ----
     subparser = subparsers.add_parser("test")
     subparser.set_defaults(callback=run_test)
     subparser.add_argument("--model-path-base", required=True)
@@ -549,6 +523,7 @@ def main():
     subparser.add_argument("--test-ctb-path", default="./data/ctb/test.txt")
     subparser.add_argument("--eval-batch-size", type=int, default=100)
 
+    # ---- parse ----
     subparser = subparsers.add_parser("parse")
     subparser.set_defaults(callback=run_parse)
     subparser.add_argument("--model-path-base", required=True)

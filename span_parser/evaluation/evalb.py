@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import trees
+from ..data import trees as trees_mod
 
 
 class FScore:
@@ -57,8 +57,8 @@ def evalb(evalb_dir, gold_trees, predicted_trees, ref_gold_path=None):
 
     assert len(gold_trees) == len(predicted_trees)
     for gold_tree, predicted_tree in zip(gold_trees, predicted_trees):
-        assert isinstance(gold_tree, trees.TreebankNode)
-        assert isinstance(predicted_tree, trees.TreebankNode)
+        assert isinstance(gold_tree, trees_mod.TreebankNode)
+        assert isinstance(predicted_tree, trees_mod.TreebankNode)
         gold_leaves = list(gold_tree.leaves())
         predicted_leaves = list(predicted_tree.leaves())
         assert len(gold_leaves) == len(predicted_leaves)

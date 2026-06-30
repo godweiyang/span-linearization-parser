@@ -1,12 +1,14 @@
-"""Word embedding loaders for GloVe / s-skip formats."""
+"""Word embedding loaders for gzipped GloVe / s-skip formats."""
 
 from __future__ import annotations
 
 import gzip
+import re
 
 import numpy as np
 
-import utils_io
+# Regular expression used to optionally normalize digits to ``0``.
+DIGIT_RE = re.compile(r"\d")
 
 
 def load_embedding_dict(embedding: str, embedding_path: str, normalize_digits: bool = False):
@@ -31,7 +33,7 @@ def load_embedding_dict(embedding: str, embedding_path: str, normalize_digits: b
                     assert embedd_dim + 1 == len(tokens)
                 embedd = np.asarray(tokens[1:], dtype=np.float32).reshape(1, -1)
                 word = (
-                    utils_io.DIGIT_RE.sub("0", tokens[0])
+                    DIGIT_RE.sub("0", tokens[0])
                     if normalize_digits
                     else tokens[0]
                 )
@@ -41,8 +43,7 @@ def load_embedding_dict(embedding: str, embedding_path: str, normalize_digits: b
         embedd_dim = -1
         embedd_dict = {}
         with gzip.open(embedding_path, "rt", encoding="utf-8") as file:
-            # skip the first line
-            next(file)
+            next(file)  # skip the header line
             for line in file:
                 line = line.strip()
                 if not line:
@@ -56,7 +57,7 @@ def load_embedding_dict(embedding: str, embedding_path: str, normalize_digits: b
                 word = " ".join(tokens[0:start])
                 embedd = np.asarray(tokens[start:], dtype=np.float32).reshape(1, -1)
                 word = (
-                    utils_io.DIGIT_RE.sub("0", word) if normalize_digits else word
+                    DIGIT_RE.sub("0", word) if normalize_digits else word
                 )
                 embedd_dict[word] = embedd
         return embedd_dict, embedd_dim

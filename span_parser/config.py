@@ -1,4 +1,4 @@
-"""A minimal hyperparameter container exposed to argparse."""
+"""Hyperparameter container exposed to argparse."""
 
 from __future__ import annotations
 
@@ -6,6 +6,13 @@ from typing import Any
 
 
 class HParams:
+    """A tiny attribute bag that knows how to populate an argparse parser.
+
+    Only non-underscore, non-method attributes are treated as hyperparameters.
+    Booleans get a ``--no-<name>`` flag when their default is ``True`` and a
+    ``--<name>`` store-true flag otherwise.
+    """
+
     _skip_keys = {"populate_arguments", "set_from_args", "print", "to_dict"}
 
     def __init__(self, **kwargs: Any) -> None:
@@ -21,12 +28,11 @@ class HParams:
         setattr(self, item, value)
 
     def to_dict(self) -> dict[str, Any]:
-        res: dict[str, Any] = {}
-        for k in dir(self):
-            if k.startswith("_") or k in self._skip_keys:
-                continue
-            res[k] = self[k]
-        return res
+        return {
+            k: self[k]
+            for k in dir(self)
+            if not k.startswith("_") and k not in self._skip_keys
+        }
 
     def populate_arguments(self, parser: Any) -> None:
         for k in dir(self):

@@ -1,6 +1,10 @@
-#!bin/bash
+#!/usr/bin/env bash
+# Train a single (non-BERT) span-linearization parser on PTB.
+set -euo pipefail
 
-python3 ./source/main.py train \
+cd "$(dirname "$0")/.."
+
+python3 -m span_parser.cli train \
     --model-path-base ./models/single_model \
     --epochs 500 \
     --use-chars-lstm \

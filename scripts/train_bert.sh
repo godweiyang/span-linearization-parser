@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-python ./source/main.py train \
+# Train a BERT-augmented span-linearization parser on PTB.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+python3 -m span_parser.cli train \
     --model-path-base ./models/bert_model \
     --epochs 500 \
     --use-bert \
